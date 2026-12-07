@@ -78,9 +78,9 @@ jobs:
       - name: Build, verify, and package libvulkan_panfrost.so
         env:
           ANDROID_NDK_HOME: /opt/android-ndk-${{ env.NDK_VERSION }}
-          PATH: /usr/lib/llvm-18/bin:/usr/local/bin:/usr/bin:/bin
         run: |
           set -euo pipefail
+          export PATH="/usr/lib/llvm-18/bin:$HOME/.local/bin:$PATH"
           bash packaging/build.sh "$ANDROID_NDK_HOME"
 
       - name: Upload build artifacts
