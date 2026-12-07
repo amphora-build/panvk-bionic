@@ -38,6 +38,7 @@
 
 #include "drm-uapi/drm.h"
 #include "drm-uapi/panthor_drm.h"
+#include "util/cache_ops.h"
 #include "util/macros.h"
 #include "util/os_mman.h"
 #include "util/u_atomic.h"
@@ -108,6 +109,28 @@ struct kbase_ioctl_mem_exec_init {
 #define KBASE_IOCTL_MEM_ALLOC     _IOWR(KBASE_IOCTL_TYPE, 5, union kbase_ioctl_mem_alloc)
 #define KBASE_IOCTL_MEM_FREE      _IOW(KBASE_IOCTL_TYPE, 7, struct kbase_ioctl_mem_free)
 #define KBASE_IOCTL_MEM_EXEC_INIT _IOW(KBASE_IOCTL_TYPE, 38, struct kbase_ioctl_mem_exec_init)
+
+struct kbase_ioctl_mem_sync {
+   uint64_t handle;
+   uint64_t user_addr;
+   uint64_t size;
+   uint8_t type;
+   uint8_t padding[7];
+};
+#define BASE_SYNCSET_OP_MSYNC 1 /* clean to memory */
+#define BASE_SYNCSET_OP_CSYNC 2 /* invalidate from memory */
+#define KBASE_IOCTL_MEM_SYNC  _IOW(KBASE_IOCTL_TYPE, 15, struct kbase_ioctl_mem_sync)
+
+#ifndef DMA_HEAP_IOCTL_ALLOC
+struct dma_heap_allocation_data {
+   uint64_t len;
+   uint32_t fd;
+   uint32_t fd_flags;
+   uint64_t heap_flags;
+};
+#define DMA_HEAP_IOC_MAGIC   'H'
+#define DMA_HEAP_IOCTL_ALLOC _IOWR(DMA_HEAP_IOC_MAGIC, 0x0, struct dma_heap_allocation_data)
+#endif
 
 struct kbase_ioctl_mem_jit_init {
    uint64_t va_pages;
@@ -287,6 +310,11 @@ struct kbase_kmod_dev {
    bool csf;
    struct drm_panthor_csif_info csif;
    struct kbase_csf_dev *csfq;
+   /* /dev/dma_heap/system fd for shareable/placeable host-visible BOs (WoW64). */
+   int dma_heap_fd;
+   /* Cached accepted ioctl layouts for legacy CSF kernels (0 = unprobed). */
+   unsigned long csf_group_create_ioctl;
+   unsigned long csf_tiler_heap_init_ioctl;
 };
 
 static void kbase_queue_init(struct kbase_queue *q);
@@ -301,6 +329,7 @@ struct kbase_kmod_bo {
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
+   int dmabuf_fd;
    bool exec;
 };
 
@@ -550,6 +579,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
    }
 
    kbase_dev->next_handle = 1;
+   kbase_dev->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
    kbase_queue_init(&kbase_dev->queue);
 
    /* A dup()ed fd of an existing context answers neither handshake, so CSF is decided by the
@@ -557,6 +587,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
    kbase_dev->csf = PAN_ARCH_MAJOR(kbase_dev->base.props.gpu_id) >= 10;
    if (kbase_dev->csf) {
       if (!kbase_csf_dev_init(kbase_dev)) {
+         if (kbase_dev->dma_heap_fd >= 0)
+            close(kbase_dev->dma_heap_fd);
          kbase_queue_finish(kbase_dev);
          pan_kmod_dev_cleanup(&kbase_dev->base);
          goto err_free_dev;
@@ -578,6 +610,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
 
    kbase_csf_dev_finish(kbase_dev);
    kbase_queue_finish(kbase_dev);
+   if (kbase_dev->dma_heap_fd >= 0)
+      close(kbase_dev->dma_heap_fd);
    pan_kmod_dev_cleanup(dev);
    pan_kmod_free(dev->allocator, kbase_dev);
 }
@@ -637,6 +671,63 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
  */
 
 static struct pan_kmod_bo *
+kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size, uint32_t flags)
+{
+   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+   const uint64_t pages = DIV_ROUND_UP(size, 4096);
+   struct dma_heap_allocation_data alloc = {
+      .len = pages * 4096,
+      .fd_flags = O_RDWR | O_CLOEXEC,
+   };
+   if (ioctl(kbase_dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc))
+      return NULL;
+
+   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
+   if (!bo) {
+      close(alloc.fd);
+      return NULL;
+   }
+
+   int dmabuf = alloc.fd;
+   union kbase_ioctl_mem_import req;
+   memset(&req, 0, sizeof(req));
+   req.in.flags = 0xfull | BASE_MEM_SAME_VA;
+   req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+   req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+   static bool import_40;
+   int ret = pan_kmod_ioctl(dev->fd, import_40 ? KBASE_IOCTL_MEM_IMPORT_40 : KBASE_IOCTL_MEM_IMPORT,
+                            &req);
+   if (ret && errno == ENOTTY && !import_40) {
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT_40, &req);
+      if (!ret)
+         import_40 = true;
+   }
+   if (ret || !(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) ||
+       req.out.va_pages < pages) {
+      pan_kmod_dev_free(dev, bo);
+      close(alloc.fd);
+      return NULL;
+   }
+
+   void *anchor = mmap(NULL, req.out.va_pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                       (off_t)req.out.gpu_va);
+   if (anchor == MAP_FAILED) {
+      pan_kmod_dev_free(dev, bo);
+      close(alloc.fd);
+      return NULL;
+   }
+
+   bo->exec = false;
+   bo->anchor = anchor;
+   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   bo->dmabuf_fd = alloc.fd;
+   pan_kmod_bo_init(&bo->base, dev, NULL, req.out.va_pages * 4096,
+                    PAN_KMOD_BO_FLAG_IMPORTED | (flags & PAN_KMOD_BO_FLAG_WB_MMAP),
+                    p_atomic_inc_return(&kbase_dev->next_handle));
+   return &bo->base;
+}
+
+static struct pan_kmod_bo *
 kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
                     uint32_t flags)
 {
@@ -650,6 +741,15 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 
    const bool exec = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
    const bool grow = !exec && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
+
+   /* Shareable / placeable host-visible BOs (Wine WoW64 VK_EXT_map_memory_placed) are backed by
+    * /dev/dma_heap/system so mmap(MAP_SHARED | MAP_FIXED) works on the dma-buf fd. */
+   if (!exclusive_vm && !exec && !grow && !(flags & PAN_KMOD_BO_FLAG_KBASE_SYNC) &&
+       kbase_dev->dma_heap_fd >= 0) {
+      struct pan_kmod_bo *dmabuf_bo = kbase_kmod_bo_alloc_dmabuf(dev, size, flags);
+      if (dmabuf_bo)
+         return dmabuf_bo;
+   }
 
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
    if (!bo)
@@ -690,6 +790,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 
    bo->exec = exec;
    bo->anchor = NULL;
+   bo->dmabuf_fd = -1;
 
    if (exec) {
       /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
@@ -721,6 +822,26 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
 
+   /* kbase's per-context memory pool recycles freed physical pages without cleaning CPU D-cache.
+    * Clean & invalidate dirty cachelines on WB_MMAP BOs before returning pages to the pool. */
+   if ((bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT) &&
+       kbase_bo->anchor && bo->size) {
+      if (pan_kmod_can_sync_bo_map_from_userland(bo->dev)) {
+         util_pre_flush_fence();
+         util_flush_inval_range_no_fence(kbase_bo->anchor, bo->size);
+         util_post_flush_inval_fence();
+      } else {
+         struct kbase_ioctl_mem_sync req = {
+            .handle = kbase_bo->gpu_va,
+            .user_addr = (uintptr_t)kbase_bo->anchor,
+            .size = bo->size,
+            .type = BASE_SYNCSET_OP_CSYNC,
+         };
+         pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_SYNC, &req);
+      }
+   }
+
    if (kbase_bo->exec) {
       struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
       if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
@@ -729,8 +850,10 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
       /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
       if (munmap(kbase_bo->anchor, bo->size))
          mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
-
    }
+
+   if (kbase_bo->dmabuf_fd >= 0)
+      close(kbase_bo->dmabuf_fd);
 
    pan_kmod_dev_free(bo->dev, kbase_bo);
 }
@@ -738,16 +861,24 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   /* dma-heap backed BOs map directly from the dma-buf fd so MAP_FIXED (placed maps) works. */
+   if (kbase_bo->dmabuf_fd >= 0)
+      return os_mmap(host_addr, bo->size, prot, flags, kbase_bo->dmabuf_fd, 0);
+
    /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
     * second CPU view of the same memory. */
-   const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+   const off_t offset = kbase_bo->gpu_va;
    return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
 }
 
 static int
 kbase_kmod_bo_export(struct pan_kmod_bo *bo)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   if (kbase_bo->dmabuf_fd >= 0)
+      return dup(kbase_bo->dmabuf_fd);
    /* kbase memory has no dma-buf of its own to hand out. */
    mesa_loge("kbase: bo_export is not implemented");
    return -1;
@@ -824,6 +955,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    bo->exec = false;
    bo->anchor = anchor;
    bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   bo->dmabuf_fd = -1;
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
 
@@ -2151,12 +2283,18 @@ struct kbase_ioctl_cs_tiler_heap_term {
    _IOW(KBASE_IOCTL_TYPE, 43, struct kbase_ioctl_cs_queue_group_term)
 #define KBASE_IOCTL_CS_TILER_HEAP_INIT                                                            \
    _IOWR(KBASE_IOCTL_TYPE, 48, union kbase_ioctl_cs_tiler_heap_init)
+#define KBASE_IOCTL_CS_TILER_HEAP_INIT_1_13                                                       \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 48, 16)
 #define KBASE_IOCTL_CS_TILER_HEAP_TERM                                                            \
    _IOW(KBASE_IOCTL_TYPE, 49, struct kbase_ioctl_cs_tiler_heap_term)
 #define KBASE_IOCTL_CS_GET_GLB_IFACE                                                              \
    _IOWR(KBASE_IOCTL_TYPE, 51, struct kbase_ioctl_cs_get_glb_iface)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE                                                         \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create)
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18                                                    \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 58, 40)
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6                                                     \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 42, 32)
 
 /* BASE_CSF_NOTIFICATION_*: what a read() of the context's fd returns, 64 bytes each. */
 #define KBASE_CSF_NOTIFICATION_SIZE              64
@@ -2557,7 +2695,26 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
          .compute_max = max_compute,
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &gc)) {
+   const unsigned long gc_layouts[] = {
+      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE,
+      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6,
+      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18,
+   };
+   int gc_ret = -1;
+   if (kdev->csf_group_create_ioctl) {
+      gc_ret = pan_kmod_ioctl(dev->fd, kdev->csf_group_create_ioctl, &gc);
+   } else {
+      for (unsigned i = 0; i < ARRAY_SIZE(gc_layouts); i++) {
+         gc_ret = pan_kmod_ioctl(dev->fd, gc_layouts[i], &gc);
+         if (!gc_ret) {
+            kdev->csf_group_create_ioctl = gc_layouts[i];
+            break;
+         }
+         if (errno != ENOTTY && errno != EINVAL)
+            break;
+      }
+   }
+   if (gc_ret) {
       mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
       goto err_free_seq;
    }
@@ -2688,6 +2845,7 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
                                      uint16_t target_in_flight, uint64_t *heap_ctx_va,
                                      uint64_t *first_chunk_va)
 {
+   struct kbase_kmod_dev *kdev = container_of(dev, struct kbase_kmod_dev, base);
    union kbase_ioctl_cs_tiler_heap_init req = {
       .in = {
          .chunk_size = chunk_size,
@@ -2696,7 +2854,25 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
          .target_in_flight = target_in_flight,
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+   const unsigned long heap_layouts[] = {
+      KBASE_IOCTL_CS_TILER_HEAP_INIT,
+      KBASE_IOCTL_CS_TILER_HEAP_INIT_1_13,
+   };
+   int ret = -1;
+   if (kdev->csf_tiler_heap_init_ioctl) {
+      ret = pan_kmod_ioctl(dev->fd, kdev->csf_tiler_heap_init_ioctl, &req);
+   } else {
+      for (unsigned i = 0; i < ARRAY_SIZE(heap_layouts); i++) {
+         ret = pan_kmod_ioctl(dev->fd, heap_layouts[i], &req);
+         if (!ret) {
+            kdev->csf_tiler_heap_init_ioctl = heap_layouts[i];
+            break;
+         }
+         if (errno != ENOTTY && errno != EINVAL)
+            break;
+      }
+   }
+   if (ret) {
       mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
       return false;
    }
@@ -2961,11 +3137,30 @@ kbase_kmod_query_timestamp(const struct pan_kmod_dev *dev)
 #endif
 }
 
-/* Cache maintenance of WB_MMAP mappings is done from userspace (pan_kmod_queue_bo_map_sync), so
- * nothing is ever queued for the kernel. */
+/* Flush deferred CPU cache syncs through KBASE_IOCTL_MEM_SYNC whenever userland cache ops
+ * were bypassed. */
 static int
 kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
 {
+   util_dynarray_foreach(&dev->pending_bo_syncs.array,
+                         struct pan_kmod_deferred_bo_sync, sync) {
+      struct kbase_kmod_bo *bo = container_of(sync->bo, struct kbase_kmod_bo, base);
+      if (!bo->anchor || sync->start > sync->bo->size ||
+          sync->size > sync->bo->size - sync->start) {
+         errno = EINVAL;
+         return -1;
+      }
+      struct kbase_ioctl_mem_sync req = {
+         .handle = bo->gpu_va,
+         .user_addr = (uintptr_t)bo->anchor + sync->start,
+         .size = sync->size,
+         .type = sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH
+                    ? BASE_SYNCSET_OP_MSYNC
+                    : BASE_SYNCSET_OP_CSYNC,
+      };
+      if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &req))
+         return -1;
+   }
    return 0;
 }
 
