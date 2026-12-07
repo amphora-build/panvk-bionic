@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 90
     env:
       NDK_VERSION: r29
-      LLVM_VER: "21"
+      LLVM_VER: "18"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,13 +43,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ca-certificates curl unzip xz-utils pkg-config ninja-build \
+            bison flex libelf-dev zlib1g-dev \
             python3 python3-pip python3-mako python3-packaging python3-yaml \
-            glslang-tools ccache patchelf lsb-release wget software-properties-common gnupg
-          # Install LLVM 21 via apt.llvm.org (fallback to distro LLVM if unavailable)
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VER} main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+            glslang-tools ccache patchelf \
             "llvm-${LLVM_VER}-dev" "libclang-${LLVM_VER}-dev" "clang-${LLVM_VER}" \
             "libclc-${LLVM_VER}-dev" "libllvmspirvlib-${LLVM_VER}-dev"
           python3 -m pip install --break-system-packages "meson>=1.5"
@@ -82,7 +78,7 @@ jobs:
       - name: Build, verify, and package libvulkan_panfrost.so
         env:
           ANDROID_NDK_HOME: /opt/android-ndk-${{ env.NDK_VERSION }}
-          PATH: /usr/lib/llvm-21/bin:/usr/local/bin:/usr/bin:/bin
+          PATH: /usr/lib/llvm-18/bin:/usr/local/bin:/usr/bin:/bin
         run: |
           set -euo pipefail
           bash packaging/build.sh "$ANDROID_NDK_HOME"
