@@ -1,0 +1,109 @@
+name: Build Android PanVK (Bionic)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Shellcheck packaging scripts
+        run: shellcheck packaging/*.sh
+      - name: Check shared-file patch budget
+        run: bash packaging/check-patch-budget.sh
+
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NDK_VERSION: r29
+      LLVM_VER: "21"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies (LLVM ${{ env.LLVM_VER }}, Meson, Ninja, glslang)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip xz-utils pkg-config ninja-build \
+            python3 python3-pip python3-mako python3-packaging python3-yaml \
+            glslang-tools ccache patchelf lsb-release wget software-properties-common gnupg
+          # Install LLVM 21 via apt.llvm.org (fallback to distro LLVM if unavailable)
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VER} main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "llvm-${LLVM_VER}-dev" "libclang-${LLVM_VER}-dev" "clang-${LLVM_VER}" \
+            "libclc-${LLVM_VER}-dev" "libllvmspirvlib-${LLVM_VER}-dev"
+          python3 -m pip install --break-system-packages "meson>=1.5"
+
+      - name: Cache Android NDK ${{ env.NDK_VERSION }}
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/android-ndk-${{ env.NDK_VERSION }}
+          key: android-ndk-${{ env.NDK_VERSION }}-linux-x86_64
+
+      - name: Download Android NDK ${{ env.NDK_VERSION }}
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fSL -o /tmp/ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          sudo unzip -q /tmp/ndk.zip -d /opt
+          rm -f /tmp/ndk.zip
+
+      - name: Cache host tools & ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build-host/bin
+            ~/.cache/ccache
+          key: panvk-bionic-host-${{ hashFiles('VERSION', 'meson.build', 'src/compiler/**', 'src/panfrost/clc/**') }}
+          restore-keys: |
+            panvk-bionic-host-
+
+      - name: Build, verify, and package libvulkan_panfrost.so
+        env:
+          ANDROID_NDK_HOME: /opt/android-ndk-${{ env.NDK_VERSION }}
+          PATH: /usr/lib/llvm-21/bin:/usr/local/bin:/usr/bin:/bin
+        run: |
+          set -euo pipefail
+          bash packaging/build.sh "$ANDROID_NDK_HOME"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-bionic-android-arm64
+          path: |
+            dist/libvulkan_panfrost.so
+            dist/*.zip
+            dist/*.tar.xz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/libvulkan_panfrost.so
+            dist/*.zip
+            dist/*.tar.xz
+            dist/SHA256SUMS

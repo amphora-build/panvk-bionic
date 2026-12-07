@@ -1,0 +1,58 @@
+name: Driver Bug Report
+description: Report a PanVK-on-kbase driver bug (device/kernel/uAPI evidence required)
+labels: ["bug", "driver"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This tracker is strictly for **Vulkan driver / kbase / gralloc / BCn** defects.
+        Reports missing SoC, kernel version, kbase uAPI version, or logs will be closed.
+        General "game X doesn't launch" support belongs in your launcher's community.
+  - type: input
+    id: device
+    attributes:
+      label: Device & SoC / GPU
+      placeholder: "e.g. Samsung Galaxy Tab S10+ / Dimensity 9300+ / Immortalis-G720 MC12"
+    validations:
+      required: true
+  - type: input
+    id: os_kernel
+    attributes:
+      label: Android Version, API Level & Kernel (`uname -a`)
+      placeholder: "e.g. Android 16 (API 36), Linux 6.6.x"
+    validations:
+      required: true
+  - type: input
+    id: driver_version
+    attributes:
+      label: panvk-bionic Release Tag & SHA-256
+      placeholder: "e.g. v0.1.0 / panvk-bionic-mesa-27.0.0-devel-..."
+    validations:
+      required: true
+  - type: input
+    id: kbase_uapi
+    attributes:
+      label: kbase uAPI Version / Coherency Mode (if known)
+      placeholder: "e.g. CSF uAPI 1.x / JM 11.x"
+    validations:
+      required: false
+  - type: dropdown
+    id: category
+    attributes:
+      label: Failure Category
+      options:
+        - Device creation / ioctl error (e.g. ENOTTY / vkCreateDevice failed)
+        - WSI / Swapchain / Gralloc / Black screen
+        - GPU fault / Device lost / Kernel reboot
+        - Readback / Cache coherency / Visual corruption
+        - 32-bit WoW64 memory mapping
+        - BCn emulation
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`logcat` filtered for `MESA`/`panvk`/`kbase`/`wine`, plus Vulkan error code)
+      render: text
+    validations:
+      required: true
